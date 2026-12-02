@@ -13,6 +13,14 @@ on:
         description: "Force rebuild even if release tag already exists"
         type: boolean
         default: false
+      mark_latest:
+        description: "Mark as GitHub latest (the in-app feed URL reads /releases/latest/download)"
+        type: boolean
+        default: true
+      build_version:
+        description: "Optional build version, e.g. 0.2.2-rc.5.20261202.1 (cut several increasing builds from ONE upstream tag for upgrade testing). Leave blank to use the upstream version."
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -20,6 +28,12 @@ permissions:
 concurrency:
   group: dsh-intel-macos-build
   cancel-in-progress: false
+
+env:
+  # Sealed into every app bundle. electron-updater appends "<channel>-mac.yml".
+  FEED_URL: https://github.com/${{ github.repository }}/releases/latest/download
+  UPDATE_CHANNEL: stable
+  UPDATER_CACHE_DIR: deepseek-harness-updater
 
 jobs:
   discover:
@@ -31,6 +45,8 @@ jobs:
       release_tag: ${{ steps.check.outputs.release_tag }}
       upstream_url: ${{ steps.check.outputs.upstream_url }}
       force_rebuild: ${{ steps.check.outputs.force_rebuild }}
+      mark_latest: ${{ steps.check.outputs.mark_latest }}
+      build_version: ${{ steps.check.outputs.build_version }}
     steps:
       - name: Discover upstream release
         id: check
@@ -40,6 +56,9 @@ jobs:
           set -euo pipefail
           target_tag="${{ github.event_name == 'workflow_dispatch' && inputs.target_tag || '' }}"
           force_rebuild="${{ github.event_name == 'workflow_dispatch' && inputs.force_rebuild || 'false' }}"
+          mark_latest="${{ github.event_name == 'workflow_dispatch' && inputs.mark_latest || 'true' }}"
+          build_version="${{ github.event_name == 'workflow_dispatch' && inputs.build_version || '' }}"
+          build_version="$(echo "$build_version" | tr -d '[:space:]')"
 
           if [[ -n "$target_tag" ]]; then
             echo "Manual target tag specified: $target_tag"
@@ -58,12 +77,18 @@ jobs:
           fi
 
           release_tag="intel-macos-${upstream_tag//\//-}"
+          if [[ -n "$build_version" ]]; then
+            release_tag="${release_tag}-$(echo "$build_version" | sed 's/[^A-Za-z0-9._-]/-/g')"
+            echo "Build version override: $build_version"
+          fi
 
           {
             echo "upstream_tag=$upstream_tag"
             echo "upstream_url=$upstream_url"
             echo "release_tag=$release_tag"
             echo "force_rebuild=$force_rebuild"
+            echo "mark_latest=$mark_latest"
+            echo "build_version=$build_version"
           } >> "$GITHUB_OUTPUT"
 
           echo "Target Upstream Tag: $upstream_tag"
@@ -87,12 +112,14 @@ jobs:
     needs: discover
     if: needs.discover.outputs.should_build == 'true'
     runs-on: macos-15-intel
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       UPSTREAM_TAG: ${{ needs.discover.outputs.upstream_tag }}
       UPSTREAM_URL: ${{ needs.discover.outputs.upstream_url }}
       RELEASE_TAG: ${{ needs.discover.outputs.release_tag }}
       FORCE_REBUILD: ${{ needs.discover.outputs.force_rebuild }}
+      MARK_LATEST: ${{ needs.discover.outputs.mark_latest }}
+      BUILD_VERSION: ${{ needs.discover.outputs.build_version }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout upstream source
@@ -125,50 +152,111 @@ jobs:
         run: |
           set -euo pipefail
           echo "Building Intel macOS desktop target directly from official upstream source..."
-          pnpm run package:mac:x64:unsigned
+          if [[ -n "${BUILD_VERSION:-}" ]]; then
+            echo "Using build version: $BUILD_VERSION"
+            pnpm run package:mac:x64:unsigned -- --build-version "$BUILD_VERSION"
+          else
+            pnpm run package:mac:x64:unsigned
+          fi
 
-      - name: Validate x86_64 packages and prepare assets
-        id: validate
+      - name: Verify x86_64 executable
         working-directory: apps/desktop
         run: |
           set -euo pipefail
-          shopt -s nullglob
-
           app_binary="$(find .desktop-build release -path '*/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness' -type f -print -quit 2>/dev/null || true)"
-          if [[ -n "$app_binary" ]]; then
-            app_file="$(file "$app_binary")"
-            echo "Executable verification: $app_file"
-            grep -q 'x86_64' <<<"$app_file"
-            if grep -q 'arm64' <<<"$app_file"; then
-              echo "Error: Application binary unexpectedly contains arm64 architecture!" >&2
-              exit 1
-            fi
+          if [[ -z "$app_binary" ]]; then
+            echo "Error: Application binary was not found!" >&2
+            exit 1
           fi
-
-          dmg_path="$(find .desktop-build release -name "*.dmg" -type f -print -quit)"
-          if [[ -z "$dmg_path" ]]; then
-            echo "Error: Packaged DMG was not found!" >&2
+          app_file="$(file "$app_binary")"
+          echo "Executable verification: $app_file"
+          grep -q 'x86_64' <<<"$app_file"
+          if grep -q 'arm64' <<<"$app_file"; then
+            echo "Error: Application binary unexpectedly contains arm64 architecture!" >&2
             exit 1
           fi
 
-          echo "Verifying DMG integrity: $dmg_path"
-          hdiutil verify "$dmg_path"
+      # ------------------------------------------------------------------
+      # Inject the update source and re-sign.
+      # The official unsigned path deliberately omits app-update.yml; without it
+      # the client fails with "this application has no packaged update source".
+      # Writing into Contents/Resources invalidates the existing signature, so
+      # re-sign before building the DMG and the update ZIP.
+      # ------------------------------------------------------------------
+      - name: Inject update source and re-sign
+        id: inject
+        working-directory: apps/desktop
+        run: |
+          set -euo pipefail
 
-          mkdir -p "$RUNNER_TEMP/artifacts"
-          cp "$dmg_path" "$RUNNER_TEMP/artifacts/"
-          cd "$RUNNER_TEMP/artifacts"
+          app="$(find .desktop-build release -maxdepth 6 -name 'DeepSeek Harness.app' -type d -print -quit 2>/dev/null || true)"
+          if [[ -z "$app" ]]; then
+            echo "Error: built .app bundle not found!" >&2
+            exit 1
+          fi
+          echo "App bundle: $app"
 
-          shasum -a 256 *.dmg > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          cfg="$app/Contents/Resources/app-update.yml"
+          {
+            printf 'provider: generic\n'
+            printf 'url: %s\n' "$FEED_URL"
+            printf 'channel: %s\n' "$UPDATE_CHANNEL"
+            printf 'updaterCacheDirName: %s\n' "$UPDATER_CACHE_DIR"
+          } > "$cfg"
+          echo "--- app-update.yml ---"
+          cat "$cfg"
 
-          echo "dmg_file=$(ls -1 "$RUNNER_TEMP/artifacts/"*.dmg)" >> "$GITHUB_OUTPUT"
-          echo "checksum_file=$RUNNER_TEMP/artifacts/SHA256SUMS.txt" >> "$GITHUB_OUTPUT"
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+
+          echo "app_path=$app" >> "$GITHUB_OUTPUT"
+
+      - name: Repackage DMG, build update ZIP and feed manifest
+        id: package
+        working-directory: apps/desktop
+        run: |
+          set -euo pipefail
+
+          app="${{ steps.inject.outputs.app_path }}"
+          version="$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")"
+          name="deepseek-harness-${version}-mac-x64"
+          echo "Version: $version"
+
+          out="$RUNNER_TEMP/artifacts"
+          rm -rf "$out"; mkdir -p "$out"
+
+          # electron-updater downloads the ZIP, not the DMG.
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$out/${name}.zip"
+
+          # Rebuild the DMG so the installer also carries app-update.yml.
+          stage="$RUNNER_TEMP/dmg-stage"
+          rm -rf "$stage"; mkdir -p "$stage"
+          cp -R "$app" "$stage/"
+          hdiutil create -volname "DeepSeek Harness" -srcfolder "$stage" -ov -format UDZO "$out/${name}.dmg"
+          hdiutil verify "$out/${name}.dmg"
+
+          # The manifest filename must be exactly "<channel>-mac.yml".
+          size="$(stat -f%z "$out/${name}.zip")"
+          sha="$(openssl dgst -sha512 -binary "$out/${name}.zip" | openssl base64 -A)"
+          {
+            printf 'version: %s\n' "$version"
+            printf 'files:\n'
+            printf '  - url: %s\n' "${name}.zip"
+            printf '    sha512: %s\n' "$sha"
+            printf '    size: %s\n' "$size"
+            printf 'path: %s\n' "${name}.zip"
+            printf 'sha512: %s\n' "$sha"
+            printf "releaseDate: '%s'\n" "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
+          } > "$out/${UPDATE_CHANNEL}-mac.yml"
+
+          cd "$out"
+          shasum -a 256 ./*.dmg ./*.zip > SHA256SUMS.txt
+          echo "--- ${UPDATE_CHANNEL}-mac.yml ---"; cat "${UPDATE_CHANNEL}-mac.yml"
+          echo "--- artifacts ---"; ls -la
 
       - name: Publish Intel macOS Release
         env:
-          DMG_FILE: ${{ steps.validate.outputs.dmg_file }}
-          CHECKSUM_FILE: ${{ steps.validate.outputs.checksum_file }}
-          GH_TOKEN: ${{ github.token }}
+          ARTIFACTS_DIR: ${{ runner.temp }}/artifacts
         run: |
           set -euo pipefail
 
@@ -180,17 +268,23 @@ jobs:
           release_notes=$(cat <<EOF
           ## DeepSeek Harness Desktop for Intel macOS (Unofficial)
 
-          Community-built Intel (x86_64) macOS packages for [DeepSeek Harness]($UPSTREAM_URL).
+          Community-built Intel (x86_64) macOS packages with an in-app update feed.
+
           - Upstream Tag: $UPSTREAM_TAG
           - Architecture: Intel x86_64 (macOS 12+)
           - Packaging Mode: Unsigned Ad-hoc (Official Clean Rebuild)
+          - Update Feed: $FEED_URL/$UPDATE_CHANNEL-mac.yml
+
+          ### Assets
+          - *.dmg : installer
+          - *.zip : the payload electron-updater downloads (do not delete)
+          - $UPDATE_CHANNEL-mac.yml : update manifest (do not delete)
+          - SHA256SUMS.txt
 
           ### Gatekeeper Notice
           These community packages are not signed by Apple. If macOS blocks launching:
           1. Right-click DeepSeek Harness.app and choose Open, or:
           2. Run in Terminal: xattr -dr com.apple.quarantine "/Applications/DeepSeek Harness.app"
-
-          SHA-256 checksums are verified and recorded in SHA256SUMS.txt.
           EOF
           )
 
@@ -212,10 +306,20 @@ jobs:
               -f sha="$tag_obj_sha" >/dev/null 2>&1 || true
           fi
 
-          gh release create "$RELEASE_TAG" \
-            "$DMG_FILE" \
-            "$CHECKSUM_FILE" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "DeepSeek Harness Desktop for Intel macOS - $UPSTREAM_TAG" \
-            --notes "$release_notes" \
-            --latest
+          latest_flag="--latest=false"
+          if [[ "$MARK_LATEST" == "true" ]]; then latest_flag="--latest"; fi
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "DeepSeek Harness Desktop for Intel macOS - $UPSTREAM_TAG" \
+              --notes "$release_notes" "$latest_flag"
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "DeepSeek Harness Desktop for Intel macOS - $UPSTREAM_TAG" \
+              --notes "$release_notes" "$latest_flag"
+          fi
+
+          gh release upload "$RELEASE_TAG" "$ARTIFACTS_DIR"/* --repo "$GITHUB_REPOSITORY" --clobber
+
+          echo "--- release assets ---"
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'

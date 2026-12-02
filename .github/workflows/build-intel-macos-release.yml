@@ -17,6 +17,10 @@ on:
         description: "Mark as GitHub latest (the in-app feed URL reads /releases/latest/download)"
         type: boolean
         default: true
+      keep_latest_tag:
+        description: "When building an OLDER version, the release tag that must stay GitHub-latest (e.g. intel-macos-...20261202.2). Prevents a backfill from stealing the update feed."
+        type: string
+        default: ""
       build_version:
         description: "Optional build version, e.g. 0.2.2-rc.5.20261202.1 (cut several increasing builds from ONE upstream tag for upgrade testing). Leave blank to use the upstream version."
         type: string
@@ -47,6 +51,7 @@ jobs:
       force_rebuild: ${{ steps.check.outputs.force_rebuild }}
       mark_latest: ${{ steps.check.outputs.mark_latest }}
       build_version: ${{ steps.check.outputs.build_version }}
+      keep_latest_tag: ${{ steps.check.outputs.keep_latest_tag }}
     steps:
       - name: Discover upstream release
         id: check
@@ -58,6 +63,7 @@ jobs:
           force_rebuild="${{ github.event_name == 'workflow_dispatch' && inputs.force_rebuild || 'false' }}"
           mark_latest="${{ github.event_name == 'workflow_dispatch' && inputs.mark_latest || 'true' }}"
           build_version="${{ github.event_name == 'workflow_dispatch' && inputs.build_version || '' }}"
+          keep_latest_tag="$(echo "${{ github.event_name == 'workflow_dispatch' && inputs.keep_latest_tag || '' }}" | tr -d '[:space:]')"
           build_version="$(echo "$build_version" | tr -d '[:space:]')"
 
           if [[ -n "$target_tag" ]]; then
@@ -89,6 +95,7 @@ jobs:
             echo "force_rebuild=$force_rebuild"
             echo "mark_latest=$mark_latest"
             echo "build_version=$build_version"
+            echo "keep_latest_tag=$keep_latest_tag"
           } >> "$GITHUB_OUTPUT"
 
           echo "Target Upstream Tag: $upstream_tag"
@@ -120,6 +127,7 @@ jobs:
       FORCE_REBUILD: ${{ needs.discover.outputs.force_rebuild }}
       MARK_LATEST: ${{ needs.discover.outputs.mark_latest }}
       BUILD_VERSION: ${{ needs.discover.outputs.build_version }}
+      KEEP_LATEST_TAG: ${{ needs.discover.outputs.keep_latest_tag }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout upstream source
@@ -352,3 +360,10 @@ jobs:
 
           echo "--- release assets ---"
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'
+
+          # A backfill of an older version must not steal the update feed.
+          if [[ -n "${KEEP_LATEST_TAG:-}" ]]; then
+            echo "Restoring $KEEP_LATEST_TAG as GitHub latest"
+            keep_id="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$KEEP_LATEST_TAG" --jq '.id')"
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$keep_id" -f make_latest=true --jq '.tag_name'
+          fi

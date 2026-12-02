@@ -220,6 +220,47 @@ jobs:
       # Writing into Contents/Resources invalidates the existing signature, so
       # re-sign before building the DMG and the update ZIP.
       # ------------------------------------------------------------------
+      # ------------------------------------------------------------------
+      # Import the code-signing identity when the repo provides one.
+      # Without a stable identity Squirrel cannot update an app on macOS:
+      # the designated requirement of an ad-hoc app degenerates to its cdhash,
+      # so a different build can never satisfy it.
+      # Secrets: MAC_CERT_P12_BASE64 (base64 of a .p12), MAC_CERT_PASSWORD,
+      #          optional MAC_CERT_IDENTITY (common name; auto-detected if empty).
+      # ------------------------------------------------------------------
+      - name: Import code-signing identity
+        id: signid
+        env:
+          MAC_CERT_P12_BASE64: ${{ secrets.MAC_CERT_P12_BASE64 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          MAC_CERT_IDENTITY: ${{ secrets.MAC_CERT_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MAC_CERT_P12_BASE64:-}" ]]; then
+            echo "::notice::MAC_CERT_P12_BASE64 is not set; skipping import (build will stay ad-hoc)"
+            exit 0
+          fi
+          kc="$RUNNER_TEMP/build.keychain-db"
+          kp="$(uuidgen)"
+          security create-keychain -p "$kp" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kp" "$kc"
+          printf '%s' "$MAC_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MAC_CERT_PASSWORD" -T /usr/bin/codesign -A
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kp" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
+          identity="${MAC_CERT_IDENTITY:-}"
+          if [[ -z "$identity" ]]; then
+            identity="$(security find-identity -v -p codesigning "$kc" | sed -n 's/.*"\(.*\)"/\1/p' | head -1)"
+          fi
+          if [[ -z "$identity" ]]; then
+            echo "Error: no code-signing identity found after import" >&2
+            exit 1
+          fi
+          echo "Signing identity: $identity"
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+
       - name: Inject update source and re-sign
         id: inject
         working-directory: apps/desktop
@@ -243,7 +284,21 @@ jobs:
           echo "--- app-update.yml ---"
           cat "$cfg"
 
-          codesign --force --deep --sign - "$app"
+          identity="${{ steps.signid.outputs.identity }}"
+          if [[ -n "$identity" ]]; then
+            # Preserve the Electron entitlements or the app will not start.
+            ent="$RUNNER_TEMP/entitlements.plist"
+            if ! codesign -d --entitlements :- "$app" > "$ent" 2>/dev/null || [[ ! -s "$ent" ]]; then
+              ent=""
+            fi
+            echo "Re-signing with: $identity"
+            codesign --force --deep --options runtime \
+              ${ent:+--entitlements "$ent"} \
+              --sign "$identity" "$app"
+          else
+            echo "::warning::no signing identity configured; falling back to ad-hoc (auto-update will not work on macOS)"
+            codesign --force --deep --sign - "$app"
+          fi
           codesign --verify --deep --strict --verbose=2 "$app"
 
           echo "app_path=$app" >> "$GITHUB_OUTPUT"
@@ -290,6 +345,14 @@ jobs:
           shasum -a 256 ./*.dmg ./*.zip > SHA256SUMS.txt
           echo "--- ${UPDATE_CHANNEL}-mac.yml ---"; cat "${UPDATE_CHANNEL}-mac.yml"
           echo "--- artifacts ---"; ls -la
+
+      - name: Remove temporary keychain
+        if: always()
+        run: |
+          kc="$RUNNER_TEMP/build.keychain-db"
+          if [[ -f "$kc" ]]; then
+            security delete-keychain "$kc" || true
+          fi
 
       - name: Publish Intel macOS Release
         env:

@@ -361,9 +361,20 @@ jobs:
           echo "--- release assets ---"
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'
 
-          # A backfill of an older version must not steal the update feed.
-          if [[ -n "${KEEP_LATEST_TAG:-}" ]]; then
-            echo "Restoring $KEEP_LATEST_TAG as GitHub latest"
-            keep_id="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$KEEP_LATEST_TAG" --jq '.id')"
-            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$keep_id" -f make_latest=true --jq '.tag_name'
+          # GitHub moves the "latest" pointer to the release created most recently,
+          # so the gh --latest flag alone is not enough. Set it explicitly, and let a
+          # backfill hand the pointer back to the tag that must stay latest.
+          own_id="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq '.id')"
+          if [[ "$MARK_LATEST" == "true" ]]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$own_id" -f make_latest=true --jq '"latest: " + .tag_name'
+          else
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$own_id" -f make_latest=false --jq '"not-latest: " + .tag_name'
+            if [[ -n "${KEEP_LATEST_TAG:-}" ]]; then
+              keep_id="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$KEEP_LATEST_TAG" --jq '.id' 2>/dev/null || true)"
+              if [[ -n "$keep_id" ]]; then
+                gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$keep_id" -f make_latest=true --jq '"restored: " + .tag_name'
+              else
+                echo "::warning::keep_latest_tag $KEEP_LATEST_TAG not found; skipped (feed may point at this older release)"
+              fi
+            fi
           fi

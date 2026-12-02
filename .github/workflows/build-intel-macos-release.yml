@@ -123,23 +123,40 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout upstream source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: deepseek-ai/deepseek-harness
           ref: ${{ needs.discover.outputs.upstream_tag }}
           fetch-depth: 1
 
-      - name: Setup Node.js & pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 11.28.5
-      - uses: actions/setup-node@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
         with:
           node-version: 22
-          cache: 'pnpm'
+
+      - name: Install pnpm
+        run: |
+          npm i -g pnpm@11.28.5
+          pnpm -v
 
       - name: Install dependencies
         run: pnpm install --no-frozen-lockfile
+
+      # The packaging pipeline converts an xlsx with the bundled LibreOffice kit.
+      # Initialising the kit once up front keeps the timed conversion later from
+      # paying first-run profile cost (this is what intermittently timed out).
+      - name: Warm up LibreOffice kit
+        run: |
+          set -uo pipefail
+          dir="$(find "$GITHUB_WORKSPACE" -maxdepth 5 -type d -name 'libreoffice-kit-darwin-x64' 2>/dev/null | head -1)"
+          echo "kit dir: ${dir:-none}"
+          if [[ -n "$dir" ]]; then
+            bin="$(find "$dir" -maxdepth 3 -type f -perm -u+x 2>/dev/null | head -1)"
+            echo "kit binary: ${bin:-none}"
+            if [[ -n "$bin" ]]; then
+              "$bin" --headless --norestore --terminate_after_init || true
+            fi
+          fi
 
       - name: Disable post-build smoke test
         run: |

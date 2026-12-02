@@ -152,11 +152,24 @@ jobs:
         run: |
           set -euo pipefail
           echo "Building Intel macOS desktop target directly from official upstream source..."
-          if [[ -n "${BUILD_VERSION:-}" ]]; then
-            echo "Using build version: $BUILD_VERSION"
-            pnpm run package:mac:x64:unsigned -- --build-version "$BUILD_VERSION"
+
+          # The packaging pipeline converts an xlsx with the bundled LibreOffice kit,
+          # which occasionally times out on a cold runner. Retry the build once.
+          run_build() {
+            if [[ -n "${BUILD_VERSION:-}" ]]; then
+              echo "Using build version: $BUILD_VERSION"
+              pnpm run package:mac:x64:unsigned -- --build-version "$BUILD_VERSION"
+            else
+              pnpm run package:mac:x64:unsigned
+            fi
+          }
+
+          if run_build; then
+            echo "build succeeded on attempt 1"
           else
-            pnpm run package:mac:x64:unsigned
+            echo "::warning::build failed on attempt 1 (likely LibreOffice conversion timeout); retrying"
+            sleep 15
+            run_build
           fi
 
       - name: Verify x86_64 executable

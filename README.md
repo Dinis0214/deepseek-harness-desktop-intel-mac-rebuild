@@ -19,7 +19,7 @@ Community-built Intel (`x86_64`) desktop packages for [DeepSeek Harness](https:/
 
 **Linux**: pick the newest `linux-x64-dsh-v...` release from the [Linux release list](../../releases?q=linux-x64-).
 
-- `deepseek-harness-<version>-linux-x64-unsigned.AppImage`
+- `deepseek-harness-<version>-linux-x86_64-unsigned.AppImage`
 - `SHA256SUMS.txt`
 
 > Linux releases are intentionally **not** marked as GitHub "latest", because the macOS in-app update feed reads `/releases/latest/download/stable-mac.yml`.
@@ -53,8 +53,8 @@ Verify the download against `SHA256SUMS.txt` before launching.
 The Linux build is a single self-contained AppImage; no installation is needed:
 
 ```bash
-chmod +x deepseek-harness-<version>-linux-x64-unsigned.AppImage
-./deepseek-harness-<version>-linux-x64-unsigned.AppImage
+chmod +x deepseek-harness-<version>-linux-x86_64-unsigned.AppImage
+./deepseek-harness-<version>-linux-x86_64-unsigned.AppImage
 ```
 
 After enabling "Allow executing file as a program" you can also double-click it in the file manager. The static AppImage runtime does not need `libfuse2`; if user namespaces are unavailable, AppRun disables the Chromium sandbox automatically. Verify the download against `SHA256SUMS.txt` before launching.

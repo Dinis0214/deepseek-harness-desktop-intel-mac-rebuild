@@ -212,8 +212,8 @@ jobs:
           - Packaging Mode: Unsigned (Official Clean Rebuild)
 
           ### Usage
-          chmod +x deepseek-harness-<version>-linux-x64-unsigned.AppImage
-          ./deepseek-harness-<version>-linux-x64-unsigned.AppImage
+          chmod +x deepseek-harness-<version>-linux-x86_64-unsigned.AppImage
+          ./deepseek-harness-<version>-linux-x86_64-unsigned.AppImage
 
           SHA-256 checksums are recorded in SHA256SUMS.txt.
           This Linux release is not marked GitHub "latest" because the macOS

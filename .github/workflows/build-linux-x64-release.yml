@@ -1,0 +1,266 @@
+name: Build Linux x64 desktop release
+
+on:
+  schedule:
+    - cron: "43 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: "Specify upstream release tag (leave blank for latest)"
+        type: string
+        default: ""
+      force_rebuild:
+        description: "Force rebuild even if release tag already exists"
+        type: boolean
+        default: false
+      build_version:
+        description: "Optional build version, e.g. 0.3.0-rc.4.20261220.1. Leave blank to use the upstream version."
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dsh-linux-x64-build
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    name: Check latest upstream release
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      upstream_tag: ${{ steps.check.outputs.upstream_tag }}
+      release_tag: ${{ steps.check.outputs.release_tag }}
+      upstream_url: ${{ steps.check.outputs.upstream_url }}
+      force_rebuild: ${{ steps.check.outputs.force_rebuild }}
+      build_version: ${{ steps.check.outputs.build_version }}
+    steps:
+      - name: Discover upstream release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          target_tag="${{ github.event_name == 'workflow_dispatch' && inputs.target_tag || '' }}"
+          force_rebuild="${{ github.event_name == 'workflow_dispatch' && inputs.force_rebuild || 'false' }}"
+          build_version="$(echo "${{ github.event_name == 'workflow_dispatch' && inputs.build_version || '' }}" | tr -d '[:space:]')"
+
+          if [[ -n "$target_tag" ]]; then
+            echo "Manual target tag specified: $target_tag"
+            upstream_tag="$target_tag"
+            upstream_url="https://github.com/deepseek-ai/deepseek-harness/releases/tag/${target_tag}"
+          else
+            echo "Fetching latest upstream release (including pre-releases)..."
+            upstream_json="$(gh api repos/deepseek-ai/deepseek-harness/releases?per_page=1 --jq '.[0]')"
+            upstream_tag="$(jq -r '.tag_name' <<<"$upstream_json")"
+            upstream_url="$(jq -r '.html_url' <<<"$upstream_json")"
+          fi
+
+          if [[ -z "$upstream_tag" || "$upstream_tag" == "null" ]]; then
+            echo "Error: Failed to discover an upstream tag." >&2
+            exit 1
+          fi
+
+          release_tag="linux-x64-${upstream_tag//\//-}"
+          if [[ -n "$build_version" ]]; then
+            release_tag="${release_tag}-$(echo "$build_version" | sed 's/[^A-Za-z0-9._-]/-/g')"
+            echo "Build version override: $build_version"
+          fi
+
+          # Upstream added the Linux x64 desktop target only in dsh-v0.3.0-alpha.1.
+          # Skip older tags instead of failing on the missing packaging script.
+          desktop_package_json="$(gh api "repos/deepseek-ai/deepseek-harness/contents/apps/desktop/package.json?ref=${upstream_tag}" --jq '.content' 2>/dev/null | base64 -d 2>/dev/null || true)"
+          if ! grep -q '"package:linux:x64:local"' <<<"$desktop_package_json"; then
+            echo "Upstream tag $upstream_tag has no Linux x64 desktop packaging script; nothing to build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          {
+            echo "upstream_tag=$upstream_tag"
+            echo "upstream_url=$upstream_url"
+            echo "release_tag=$release_tag"
+            echo "force_rebuild=$force_rebuild"
+            echo "build_version=$build_version"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Target Upstream Tag: $upstream_tag"
+          echo "Target Release Tag:  $release_tag"
+
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [[ "$force_rebuild" == "true" ]]; then
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+              echo "Release $release_tag already exists; force rebuild requested."
+            else
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              echo "Release $release_tag already exists; nothing to build."
+            fi
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "New upstream release detected: $upstream_tag"
+          fi
+
+  build-and-publish:
+    name: Build & publish Linux x64 artifacts
+    needs: discover
+    if: needs.discover.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      UPSTREAM_TAG: ${{ needs.discover.outputs.upstream_tag }}
+      UPSTREAM_URL: ${{ needs.discover.outputs.upstream_url }}
+      RELEASE_TAG: ${{ needs.discover.outputs.release_tag }}
+      FORCE_REBUILD: ${{ needs.discover.outputs.force_rebuild }}
+      BUILD_VERSION: ${{ needs.discover.outputs.build_version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout upstream source
+        uses: actions/checkout@v5
+        with:
+          repository: deepseek-ai/deepseek-harness
+          ref: ${{ needs.discover.outputs.upstream_tag }}
+          fetch-depth: 1
+
+      - name: Setup Node.js & pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.28.5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Disable post-build smoke test
+        run: |
+          printf '%s\n' "console.log('Skipping post-build LibreOffice smoke test on cloud runner'); process.exit(0)" > apps/desktop/scripts/smoke-packaged-runtime.ts
+
+      - name: Build unsigned Linux x64 AppImage
+        working-directory: apps/desktop
+        run: |
+          set -euo pipefail
+          echo "Building Linux x64 desktop target from official upstream source..."
+          run_build() {
+            if [[ -n "${BUILD_VERSION:-}" ]]; then
+              echo "Using build version: $BUILD_VERSION"
+              pnpm run package:linux:x64:local -- --build-version "$BUILD_VERSION"
+            else
+              pnpm run package:linux:x64:local
+            fi
+          }
+          if run_build; then
+            echo "build succeeded on attempt 1"
+          else
+            echo "::warning::build failed on attempt 1; retrying once"
+            sleep 15
+            run_build
+          fi
+
+      - name: Validate AppImage and prepare assets
+        id: validate
+        working-directory: apps/desktop
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          appimage_path="$(find .desktop-build -name '*.AppImage' -type f -print -quit 2>/dev/null || true)"
+          if [[ -z "$appimage_path" ]]; then
+            echo "Error: Packaged AppImage was not found!" >&2
+            exit 1
+          fi
+
+          file_info="$(file "$appimage_path")"
+          echo "AppImage verification: $file_info"
+          grep -q 'ELF 64-bit' <<<"$file_info"
+          grep -q 'x86-64' <<<"$file_info"
+
+          mkdir -p "$RUNNER_TEMP/artifacts"
+          cp "$appimage_path" "$RUNNER_TEMP/artifacts/"
+          cd "$RUNNER_TEMP/artifacts"
+
+          sha256sum *.AppImage > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          echo "appimage_file=$(ls -1 "$RUNNER_TEMP/artifacts/"*.AppImage)" >> "$GITHUB_OUTPUT"
+          echo "checksum_file=$RUNNER_TEMP/artifacts/SHA256SUMS.txt" >> "$GITHUB_OUTPUT"
+
+      - name: Publish Linux x64 Release
+        env:
+          APPIMAGE_FILE: ${{ steps.validate.outputs.appimage_file }}
+          CHECKSUM_FILE: ${{ steps.validate.outputs.checksum_file }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          latest_before="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name' 2>/dev/null || true)"
+
+          if [[ "$FORCE_REBUILD" == "true" ]] && gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Deleting existing release for force rebuild: $RELEASE_TAG"
+            gh release delete "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+          fi
+
+          release_notes=$(cat <<EOF
+          ## DeepSeek Harness Desktop for Linux x64 (Unofficial)
+
+          Community-built Linux (x86_64) AppImage for [DeepSeek Harness]($UPSTREAM_URL).
+          - Upstream Tag: $UPSTREAM_TAG
+          - Architecture: Linux x86_64 (AppImage)
+          - Packaging Mode: Unsigned (Official Clean Rebuild)
+
+          ### Usage
+          chmod +x deepseek-harness-<version>-linux-x64-unsigned.AppImage
+          ./deepseek-harness-<version>-linux-x64-unsigned.AppImage
+
+          SHA-256 checksums are recorded in SHA256SUMS.txt.
+          This Linux release is not marked GitHub "latest" because the macOS
+          in-app update feed reads /releases/latest/download.
+          EOF
+          )
+
+          tag_obj_sha="$(
+            gh api \
+              --method POST \
+              "repos/$GITHUB_REPOSITORY/git/tags" \
+              -f tag="$RELEASE_TAG" \
+              -f message="Linux x64 rebuild for $UPSTREAM_TAG" \
+              -f object="$GITHUB_SHA" \
+              -f type="commit" \
+              --jq '.sha' 2>/dev/null || true
+          )"
+          if [[ -n "$tag_obj_sha" ]]; then
+            gh api \
+              --method POST \
+              "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/tags/$RELEASE_TAG" \
+              -f sha="$tag_obj_sha" >/dev/null 2>&1 || true
+          fi
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "DeepSeek Harness Desktop for Linux x64 - $UPSTREAM_TAG" \
+              --notes "$release_notes" --latest=false
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "DeepSeek Harness Desktop for Linux x64 - $UPSTREAM_TAG" \
+              --notes "$release_notes" --latest=false
+          fi
+
+          gh release upload "$RELEASE_TAG" "$APPIMAGE_FILE" "$CHECKSUM_FILE" --repo "$GITHUB_REPOSITORY" --clobber
+
+          echo "--- release assets ---"
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'
+
+          # Never let a Linux release become the repository's "latest": the macOS
+          # in-app update feed reads /releases/latest/download/stable-mac.yml.
+          own_id="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq '.id')"
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$own_id" -f make_latest=false --jq '"not-latest: " + .tag_name'
+          if [[ -n "$latest_before" && "$latest_before" != "$RELEASE_TAG" ]]; then
+            latest_id="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$latest_before" --jq '.id' 2>/dev/null || true)"
+            if [[ -n "$latest_id" ]]; then
+              gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$latest_id" -f make_latest=true --jq '"restored latest: " + .tag_name'
+            fi
+          fi

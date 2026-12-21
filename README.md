@@ -59,6 +59,8 @@ chmod +x deepseek-harness-<version>-linux-x86_64-unsigned.AppImage
 
 After enabling "Allow executing file as a program" you can also double-click it in the file manager. The static AppImage runtime does not need `libfuse2`; if user namespaces are unavailable, AppRun disables the Chromium sandbox automatically. Verify the download against `SHA256SUMS.txt` before launching.
 
+The Linux workflow also patches the AppImage after building: it adds the hicolor icon sizes generated from the bundled 1024px source (upstream only ships that one size, which hicolor's `index.theme` does not list) and sets `StartupWMClass=deepseek-ai-dsh-desktop` to match the real Electron `WM_CLASS`. Without this, desktop environments show a blank document / gear icon instead of the DeepSeek whale.
+
 ---
 
 ## ⚙️ How Releases Are Built

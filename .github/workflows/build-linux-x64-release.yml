@@ -17,6 +17,11 @@ on:
         description: "Optional build version, e.g. 0.3.0-rc.4.20261220.1. Leave blank to use the upstream version."
         type: string
         default: ""
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-linux-x64-release.yml"
+      - "scripts/patch_linux_appimage.py"
 
 permissions:
   contents: write
@@ -46,6 +51,12 @@ jobs:
           target_tag="${{ github.event_name == 'workflow_dispatch' && inputs.target_tag || '' }}"
           force_rebuild="${{ github.event_name == 'workflow_dispatch' && inputs.force_rebuild || 'false' }}"
           build_version="$(echo "${{ github.event_name == 'workflow_dispatch' && inputs.build_version || '' }}" | tr -d '[:space:]')"
+
+          # A push that changes the Linux workflow or its helper is an explicit rebuild request.
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            echo "Push to the Linux build workflow: forcing rebuild of the current release"
+            force_rebuild="true"
+          fi
 
           if [[ -n "$target_tag" ]]; then
             echo "Manual target tag specified: $target_tag"
@@ -159,6 +170,25 @@ jobs:
             sleep 15
             run_build
           fi
+
+      - name: Checkout workflow helper scripts
+        uses: actions/checkout@v5
+        with:
+          path: helper
+
+      - name: Patch Linux AppImage metadata (icon sizes + StartupWMClass)
+        working-directory: apps/desktop
+        run: |
+          set -euo pipefail
+          appimage_path="$(find .desktop-build -name '*.AppImage' -type f -print -quit)"
+          if [[ -z "$appimage_path" ]]; then
+            echo "Error: Packaged AppImage was not found!" >&2
+            exit 1
+          fi
+          echo "Patching $appimage_path"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends squashfs-tools imagemagick
+          python3 "$GITHUB_WORKSPACE/helper/scripts/patch_linux_appimage.py" "$PWD/$appimage_path"
 
       - name: Validate AppImage and prepare assets
         id: validate

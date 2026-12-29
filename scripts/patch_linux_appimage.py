@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Patch a built DeepSeek Harness Linux AppImage so its desktop icon is visible.
+"""Patch a built DeepSeek Harness Linux AppImage for desktop integration and updates.
 
 Upstream's electron-builder Linux target produces an AppImage that:
 
@@ -12,11 +12,18 @@ Upstream's electron-builder Linux target produces an AppImage that:
   window list then cannot associate the window with its desktop entry and shows
   a generic gear icon.
 
+The unsigned build also omits ``resources/app-update.yml``. Upstream's desktop
+update coordinator refuses to check for updates unless that file exists, so the
+workflow passes ``--update-url`` to embed a generic feed pointing at the rolling
+``stable-linux.yml`` release asset.
+
 This script unpacks the AppImage, adds the missing hicolor sizes (generated from
 the existing 1024px source), fixes StartupWMClass, and repacks the AppImage with
 the original runtime. It is idempotent.
 
-Usage: python3 patch_linux_appimage.py /path/to/deepseek-harness-*.AppImage
+Usage: python3 patch_linux_appimage.py /path/to/deepseek-harness-*.AppImage \\
+           --update-url https://github.com/<owner>/<repo>/releases/download/dsh-linux-update-feed \\
+           [--channel stable]
 """
 
 from __future__ import annotations
@@ -26,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import argparse
 from pathlib import Path
 
 # The exact directory list is read from the hicolor index.theme at run time; this
@@ -35,6 +43,8 @@ DESKTOP_NAME = "deepseek-harness.desktop"
 ICON_NAME = "deepseek-harness"
 ICON_REL = "usr/share/icons/hicolor/1024x1024/apps/deepseek-harness.png"
 WM_CLASS = "deepseek-ai-dsh-desktop"
+UPDATER_CACHE_DIR = "deepseek-harness-updater"
+UPDATE_CONFIG_REL = "resources/app-update.yml"
 
 
 def hicolor_app_dirs() -> list[tuple[str, int]]:
@@ -102,11 +112,48 @@ def make_sizes(root: Path) -> list[tuple[str, int]]:
     return pairs
 
 
+def find_resources_dir(root: Path) -> Path:
+    """Locate the Electron resources directory inside an extracted AppImage."""
+    direct = root / "resources"
+    if (direct / "app.asar").is_file():
+        return direct
+    for asar in sorted(root.glob("**/resources/app.asar")):
+        return asar.parent
+    return direct
+
+
+def write_update_config(root: Path, url: str, channel: str) -> Path:
+    """Write the generic update feed consumed by electron-updater on Linux."""
+    resources = find_resources_dir(root)
+    resources.mkdir(parents=True, exist_ok=True)
+    target = resources / "app-update.yml"
+    target.write_text(
+        "provider: generic\n"
+        f"url: {url.rstrip('/')}\n"
+        f"channel: {channel}\n"
+        f"updaterCacheDirName: {UPDATER_CACHE_DIR}\n",
+        encoding="utf-8",
+    )
+    return target
+
+
 def main() -> int:
-    if len(sys.argv) != 2:
-        print(__doc__, file=sys.stderr)
-        return 2
-    appimage = Path(sys.argv[1]).resolve()
+    parser = argparse.ArgumentParser(
+        description="Patch the desktop entry, icon sizes and update feed of a DeepSeek Harness AppImage.",
+    )
+    parser.add_argument("appimage", help="path to deepseek-harness-*.AppImage")
+    parser.add_argument(
+        "--update-url",
+        default=os.environ.get("DSH_UPDATE_URL", ""),
+        help="generic update feed base URL (defaults to $DSH_UPDATE_URL)",
+    )
+    parser.add_argument(
+        "--channel",
+        default=os.environ.get("DSH_UPDATE_CHANNEL", "stable"),
+        help="update channel written to app-update.yml (default: stable)",
+    )
+    args = parser.parse_args()
+    appimage = Path(args.appimage).resolve()
     if not appimage.is_file():
         raise SystemExit(f"AppImage not found: {appimage}")
     if not os.access(appimage, os.X_OK):
@@ -130,6 +177,12 @@ def main() -> int:
 
         pairs = make_sizes(root)
         print(f"desktop patched; icon sizes: {len(pairs)}")
+
+        if args.update_url:
+            config = write_update_config(root, args.update_url, args.channel)
+            print(f"update feed embedded at {config.relative_to(root)} -> {args.update_url}")
+        else:
+            print("::warning::no --update-url given; AppImage will have no in-app update source")
 
         sqfs = tmpdir / "new.squashfs"
         run(["mksquashfs", str(root), str(sqfs), "-noappend", "-comp", "zstd",

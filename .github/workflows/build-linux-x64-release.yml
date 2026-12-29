@@ -100,13 +100,36 @@ jobs:
           echo "Target Upstream Tag: $upstream_tag"
           echo "Target Release Tag:  $release_tag"
 
+          feed_tag="dsh-linux-update-feed"
+          release_exists=false
           if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            release_exists=true
+          fi
+
+          # The versioned release and the rolling update feed must both be current.
+          # If the feed is missing or points at another release (for example after
+          # an interrupted publish), rebuild to repair it instead of skipping.
+          feed_ready=false
+          if [[ "$release_exists" == "true" && "$force_rebuild" != "true" ]]; then
+            feed_tmp="$(mktemp -d)"
+            if gh release download "$feed_tag" --repo "$GITHUB_REPOSITORY" \
+                -p stable-linux.yml -D "$feed_tmp" --clobber >/dev/null 2>&1 \
+                && grep -q "/releases/download/${release_tag}/" "$feed_tmp/stable-linux.yml"; then
+              feed_ready=true
+            fi
+            rm -rf "$feed_tmp"
+          fi
+
+          if [[ "$release_exists" == "true" ]]; then
             if [[ "$force_rebuild" == "true" ]]; then
               echo "should_build=true" >> "$GITHUB_OUTPUT"
               echo "Release $release_tag already exists; force rebuild requested."
-            else
+            elif [[ "$feed_ready" == "true" ]]; then
               echo "should_build=false" >> "$GITHUB_OUTPUT"
-              echo "Release $release_tag already exists; nothing to build."
+              echo "Release $release_tag and Linux update feed are up to date; nothing to build."
+            else
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+              echo "Release $release_tag exists but the Linux update feed is missing or stale; rebuilding to repair it."
             fi
           else
             echo "should_build=true" >> "$GITHUB_OUTPUT"
@@ -125,6 +148,9 @@ jobs:
       RELEASE_TAG: ${{ needs.discover.outputs.release_tag }}
       FORCE_REBUILD: ${{ needs.discover.outputs.force_rebuild }}
       BUILD_VERSION: ${{ needs.discover.outputs.build_version }}
+      UPDATE_CHANNEL: stable
+      UPDATE_FEED_TAG: dsh-linux-update-feed
+      UPDATE_FEED_URL: https://github.com/${{ github.repository }}/releases/download/dsh-linux-update-feed
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout upstream source
@@ -188,7 +214,9 @@ jobs:
           echo "Patching $appimage_path"
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends squashfs-tools imagemagick
-          python3 "$GITHUB_WORKSPACE/helper/scripts/patch_linux_appimage.py" "$PWD/$appimage_path"
+          python3 "$GITHUB_WORKSPACE/helper/scripts/patch_linux_appimage.py" "$PWD/$appimage_path" \
+            --update-url "$UPDATE_FEED_URL" \
+            --channel "$UPDATE_CHANNEL"
 
       - name: Validate AppImage and prepare assets
         id: validate
@@ -218,10 +246,35 @@ jobs:
           echo "appimage_file=$(ls -1 "$RUNNER_TEMP/artifacts/"*.AppImage)" >> "$GITHUB_OUTPUT"
           echo "checksum_file=$RUNNER_TEMP/artifacts/SHA256SUMS.txt" >> "$GITHUB_OUTPUT"
 
+          appimage_name="$(basename "$(ls -1 "$RUNNER_TEMP/artifacts/"*.AppImage)")"
+          appimage_sha512="$(openssl dgst -sha512 -binary "$appimage_name" | base64 -w0)"
+          appimage_size="$(stat -c%s "$appimage_name")"
+          app_version="${BUILD_VERSION:-$(jq -r '.version' "$GITHUB_WORKSPACE/apps/desktop/package.json")}"
+          if ! grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+' <<<"$app_version"; then
+            echo "Error: could not determine a semver app version (got '$app_version')" >&2
+            exit 1
+          fi
+          release_date="$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
+          download_base="https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG"
+          cat > stable-linux.yml <<EOF
+          version: "$app_version"
+          files:
+            - url: "$download_base/$appimage_name"
+              sha512: "$appimage_sha512"
+              size: $appimage_size
+          path: "$appimage_name"
+          sha512: "$appimage_sha512"
+          releaseDate: '$release_date'
+          EOF
+          echo "--- stable-linux.yml ---"
+          cat stable-linux.yml
+          echo "update_file=$RUNNER_TEMP/artifacts/stable-linux.yml" >> "$GITHUB_OUTPUT"
+
       - name: Publish Linux x64 Release
         env:
           APPIMAGE_FILE: ${{ steps.validate.outputs.appimage_file }}
           CHECKSUM_FILE: ${{ steps.validate.outputs.checksum_file }}
+          UPDATE_FILE: ${{ steps.validate.outputs.update_file }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -246,6 +299,8 @@ jobs:
           ./deepseek-harness-<version>-linux-x86_64-unsigned.AppImage
 
           SHA-256 checksums are recorded in SHA256SUMS.txt.
+          The AppImage embeds a generic update feed and checks stable-linux.yml on
+          the rolling dsh-linux-update-feed release for in-app updates.
           This Linux release is not marked GitHub "latest" because the macOS
           in-app update feed reads /releases/latest/download.
           EOF
@@ -279,7 +334,7 @@ jobs:
               --notes "$release_notes" --latest=false
           fi
 
-          gh release upload "$RELEASE_TAG" "$APPIMAGE_FILE" "$CHECKSUM_FILE" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$RELEASE_TAG" "$APPIMAGE_FILE" "$CHECKSUM_FILE" "$UPDATE_FILE" --repo "$GITHUB_REPOSITORY" --clobber
 
           echo "--- release assets ---"
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'
@@ -289,6 +344,43 @@ jobs:
           own_id="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq '.id')"
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$own_id" -f make_latest=false --jq '"not-latest: " + .tag_name'
           if [[ -n "$latest_before" && "$latest_before" != "$RELEASE_TAG" ]]; then
+            latest_id="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$latest_before" --jq '.id' 2>/dev/null || true)"
+            if [[ -n "$latest_id" ]]; then
+              gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$latest_id" -f make_latest=true --jq '"restored latest: " + .tag_name'
+            fi
+          fi
+
+          # Rolling feed release read by the embedded app-update.yml. It only holds
+          # the volatile stable-linux.yml whose URLs point at the immutable
+          # versioned release above, and must never become GitHub "latest".
+          feed_notes=$(cat <<EOF
+          ## DeepSeek Harness Desktop for Linux x64 — in-app update feed
+
+          This release is the rolling update feed for the Linux AppImage builds.
+          It carries \`stable-linux.yml\`, which electron-updater fetches on Linux
+          as \`stable-linux.yml\`. The file points at the immutable versioned
+          release asset, e.g. \`$RELEASE_TAG\`.
+
+          Do not download the AppImage from here; use the versioned release:
+          https://github.com/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG
+          EOF
+          )
+          if gh release view "$UPDATE_FEED_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$UPDATE_FEED_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "DeepSeek Harness Linux x64 update feed" \
+              --notes "$feed_notes" --prerelease --latest=false
+          else
+            gh release create "$UPDATE_FEED_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "DeepSeek Harness Linux x64 update feed" \
+              --notes "$feed_notes" --prerelease --latest=false
+          fi
+          gh release upload "$UPDATE_FEED_TAG" "$UPDATE_FILE" --repo "$GITHUB_REPOSITORY" --clobber
+          echo "--- update feed release assets ---"
+          gh release view "$UPDATE_FEED_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'
+
+          feed_id="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$UPDATE_FEED_TAG" --jq '.id')"
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$feed_id" -f make_latest=false --jq '"feed not-latest: " + .tag_name'
+          if [[ -n "$latest_before" && "$latest_before" != "$UPDATE_FEED_TAG" ]]; then
             latest_id="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$latest_before" --jq '.id' 2>/dev/null || true)"
             if [[ -n "$latest_id" ]]; then
               gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$latest_id" -f make_latest=true --jq '"restored latest: " + .tag_name'
